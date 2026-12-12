@@ -1,0 +1,195 @@
+# Windows RDP Gaming Setup V13
+
+```yaml
+name: Windows RDP Gaming Setup V14
+
+'on':
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Tempo ativo (minutos)'
+        required: true
+        default: '360'
+
+jobs:
+  windows-rdp:
+    runs-on: windows-latest
+
+    steps:
+      - name: Instalar Tailscale
+        shell: powershell
+        run: |
+          Write-Host "Baixando Tailscale..."
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile "$env:TEMP\tailscale.msi"
+
+          Start-Process msiexec.exe -ArgumentList "/i $env:TEMP\tailscale.msi /quiet /norestart" -Wait
+          Start-Sleep -Seconds 15
+
+      - name: Conectar ao Tailscale
+        shell: powershell
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            throw "Configure o GitHub Secret TAILSCALE_AUTHKEY."
+          }
+
+          & "C:\Program Files\Tailscale\tailscale.exe" up `
+            --authkey="$env:TS_AUTHKEY" `
+            --hostname="github-gaming-${{ github.run_number }}" `
+            --accept-routes
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Falha ao conectar ao Tailscale."
+          }
+
+          Start-Sleep -Seconds 10
+
+      - name: Configurar RDP e Usuario
+        shell: powershell
+        run: |
+          Write-Host "Criando usuario..."
+
+          # Senha com complexidade garantida
+          $Password = "GmR!" + [guid]::NewGuid().ToString("N").Substring(0,12) + "9aA"
+          $SecurePass = ConvertTo-SecureString $Password -AsPlainText -Force
+
+          $UserExists = Get-LocalUser -Name "gamer" -ErrorAction SilentlyContinue
+
+          if ($UserExists) {
+            Set-LocalUser -Name "gamer" -Password $SecurePass
+          } else {
+            New-LocalUser -Name "gamer" `
+              -Password $SecurePass `
+              -FullName "Gaming User" `
+              -Description "Gaming Setup"
+
+            Add-LocalGroupMember -Group "Administrators" -Member "gamer"
+            Add-LocalGroupMember -Group "Remote Desktop Users" -Member "gamer"
+          }
+
+          # Habilitar RDP
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+
+          # Armazenamento temporário da senha
+          $Password | Out-File "$env:TEMP\rdp_password.txt" -Force
+
+          Write-Host "Usuario configurado!"
+
+      - name: Instalar Chocolatey
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+          iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+
+      - name: Instalar Steam
+        shell: powershell
+        run: |
+          choco install steam -y
+          Write-Host "Steam instalado!"
+
+      - name: Baixar LuaTools
+        shell: powershell
+        run: |
+          Write-Host "Baixando LuaTools v1.3.1..."
+
+          $LuaToolsUrl = "https://github.com/madoiscool/LuaTools/releases/download/v1.3.1/LuaTools-win-Setup.exe"
+          $Desktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
+          $LuaToolsPath = "$Desktop\LuaTools-Setup.exe"
+
+          try {
+            Invoke-WebRequest -Uri $LuaToolsUrl -OutFile $LuaToolsPath
+            Write-Host "LuaTools baixado!"
+          } catch {
+            Write-Host "Erro ao baixar LuaTools: $_"
+          }
+
+      - name: Criar arquivo de info
+        shell: powershell
+        run: |
+          $Desktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
+
+          $info = @"
+          GAMING SETUP - WINDOWS RDP V13
+
+          APPS INSTALADOS:
+          - Steam
+
+          INSTALADORES:
+          - LuaTools-Setup.exe
+
+          Execute o instalador manualmente.
+          Aproveite seu setup gaming!
+          "@
+
+          $info | Out-File "$Desktop\GAMING_SETUP_INFO.txt" -Encoding UTF8
+
+      - name: Mostrar informacoes
+        shell: powershell
+        run: |
+          $IP = & "C:\Program Files\Tailscale\tailscale.exe" ip -4
+          $Password = Get-Content "$env:TEMP\rdp_password.txt"
+
+          Write-Host "======================================"
+          Write-Host "GAMING SETUP PRONTO"
+          Write-Host "======================================"
+          Write-Host "IP: $IP"
+          Write-Host "Usuario: gamer"
+          Write-Host "Senha: $Password"
+          Write-Host "Steam instalado"
+          Write-Host "LuaTools baixado na area de trabalho"
+          Write-Host "Duracao: ${{ github.event.inputs.duration }} minutos"
+
+      - name: Manter ativo
+        shell: powershell
+        run: |
+          $Duration = [int]"${{ github.event.inputs.duration }}"
+
+          if ($Duration -lt 1 -or $Duration -gt 1440) {
+            throw "Duracao invalida. Use entre 1 e 1440 minutos."
+          }
+
+          Write-Host "Servidor ativo!"
+
+          for ($i = 1; $i -le $Duration; $i++) {
+            $Remaining = $Duration - $i
+            $Time = Get-Date -Format "HH:mm:ss"
+
+            $Sessions = qwinsta 2>$null | Select-String "rdp"
+            $ActiveRDP = @($Sessions).Count
+
+            Write-Host "[$Time] $i/$Duration min | Restam $Remaining | Conexoes $ActiveRDP"
+
+            if ($i % 10 -eq 0) {
+              $IP = & "C:\Program Files\Tailscale\tailscale.exe" ip -4
+              Write-Host "IP: $IP"
+            }
+
+            Start-Sleep -Seconds 60
+          }
+
+          Write-Host "Tempo esgotado!"
+
+      - name: Limpar
+        if: always()
+        shell: powershell
+        run: |
+          Write-Host "Encerrando..."
+
+          if (Test-Path "C:\Program Files\Tailscale\tailscale.exe") {
+            & "C:\Program Files\Tailscale\tailscale.exe" down
+          }
+
+          Remove-Item "$env:TEMP\rdp_password.txt" -ErrorAction SilentlyContinue
+
+          Write-Host "Encerrado!"
+```
